@@ -4,55 +4,55 @@
 [![Tokio](https://img.shields.io/badge/Runtime-Tokio-blue)](https://tokio.rs/)
 [![Protocol](https://img.shields.io/badge/Minecraft-1.21.11%20--%2026.4.1-green)](https://minecraft.net/)
 
-Lightweight, multi-version **Minecraft Java proxy** written in **Rust** (`tokio` + `flate2` + native `pumpkin-java-multiversion`).
+Лёгкий мультиверсионный **Minecraft Java прокси** на **Rust** (`tokio` + `flate2` + нативный `pumpkin-java-multiversion`).
 
-Built to sit in front of **Pumpkin** (`26.4.1`, protocol `779`) and replace heavy JVM proxies (`ViaProxy` / `Velocity`) and slow WASM plugin boundaries.
+Создан как замена тяжёлым JVM-прокси (`ViaProxy` / `Velocity`) и медленной WASM-прослойке перед ядром **Pumpkin** (`26.4.1`, протокол `779`).
 
 ---
 
-## Benchmarks (real test, ~394–401 players online)
+## Замеры производительности (~394–401 онлайн)
 
-| Metric | ViaProxy (Java / Netty) | `rust-proxy-mc` |
+| Метрика | ViaProxy (Java / Netty) | `rust-proxy-mc` |
 | --- | :---: | :---: |
-| **RAM (RSS)** | ~4,096 MB | **~16–34 MB** |
-| **CPU (400 online)** | ~56% | **~6–26%** |
-| **Native 26.4.1 path** | Netty pipeline | Zero-copy `copy_bidirectional` |
-| **Multi-version layer** | JVM translation | Native Rust crate (no WASM) |
+| **ОЗУ (RSS)** | ~4,096 MB | **~16–34 MB** |
+| **CPU (400 онлайн)** | ~56% | **~6–26%** |
+| **Нативный 26.4.1** | Netty pipeline | Zero-copy `copy_bidirectional` |
+| **Мультиверсия** | JVM-трансляция | Нативный Rust-крейт (без WASM) |
 
 ---
 
-## Features
+## Возможности
 
-- **Zero-copy passthrough** for native `26.4.1` (`779`) clients and status pings (`tokio::io::copy_bidirectional`).
-- **Native multi-version translation** for older Java clients (`1.21.11` – `26.4` and earlier) via `PacketTranslator` without WebAssembly overhead.
-- **No client-side double compression**: keeps the `client ↔ proxy` leg uncompressed while speaking standard zlib framing to the backend (`proxy ↔ Pumpkin`).
-- **LoginFinished translation** and deferred `SetCompression` timing matching Pumpkin's handshake behavior.
-- **Resilient accept loop**: survives transient socket errors cleanly when paired with `ulimit -n 65536`.
+- **Zero-copy passthrough** для нативных клиентов `26.4.1` (`779`) и status-пингов (`tokio::io::copy_bidirectional`).
+- **Нативная мультиверсия** для клиентов `1.21.11` – `26.4` (и старее) через `PacketTranslator` без оверхеда WebAssembly.
+- **Без двойного сжатия**: плечо `клиент ↔ прокси` без сжатия, бэкенд `прокси ↔ Pumpkin` работает по стандартному zlib-фреймингу.
+- **Корректный трекинг метаданных сущностей** (`entity_data::join_viewer` / `for_viewer` / `forget_viewer`) — отображаются лежащие предметы, эффекты и абсорбция на всех версиях.
+- **Устойчивый цикл `accept()`**: не падает при сетевых ошибках, держит тысячи соединений при `ulimit -n 65536`.
 
 ---
 
-## Architecture
+## Архитектура
 
 ```text
-Minecraft Client (1.21.11 – 26.4.1)
+Minecraft Клиент (1.21.11 – 26.4.1)
           │
-          ▼  0.0.0.0:25565 (uncompressed)
+          ▼  0.0.0.0:25565 (без сжатия)
    ┌─────────────────┐
-   │  rust-proxy-mc  │  • proto == 779 or status → zero-copy passthrough
-   │   (Tokio async) │  • older proto → native PacketTranslator
+   │  rust-proxy-mc  │  • proto == 779 или status → zero-copy passthrough
+   │   (Tokio async) │  • старые версии → нативный PacketTranslator
    └─────────────────┘
           │
           ▼  127.0.0.1:25566
    ┌─────────────────┐
-   │  Pumpkin 0.3.1  │  (pure 26.4.1 core, no WASM plugin)
+   │  Pumpkin 0.3.1  │  (чистое ядро 26.4.1, без WASM-плагина)
    └─────────────────┘
 ```
 
 ---
 
-## Build & Run
+## Сборка и запуск
 
-`Cargo.toml` references local checkouts of `Pumpkin` and `pumpkin-java-multiversion` (e.g. under `/opt/`):
+В `Cargo.toml` указаны локальные пути к `Pumpkin` и `pumpkin-java-multiversion` (например, в `/opt/`):
 
 ```toml
 pumpkin-java-multiversion = { path = "/opt/pumpkin-java-multiversion" }
@@ -61,22 +61,22 @@ pumpkin-data              = { path = "/opt/Pumpkin/crates/pumpkin-data" }
 pumpkin-plugin-api        = { path = "/opt/Pumpkin/crates/pumpkin-plugin-api" }
 ```
 
-### Compile
+### Компиляция
 
 ```bash
 cargo build --release
 ```
 
-*(On low-RAM VPS hosts, use `CARGO_PROFILE_RELEASE_LTO=off cargo build --release -j 1`.)*
+*(На слабых VPS с малым объёмом ОЗУ: `CARGO_PROFILE_RELEASE_LTO=off cargo build --release -j 1`.)*
 
-### Run
+### Запуск
 
 ```bash
 ulimit -n 65536
 ./target/release/rust-proxy
 ```
 
-Default addresses (configured as constants in `src/main.rs`):
+Адреса по умолчанию (`src/main.rs`):
 
 - `LISTEN_ADDR`: `0.0.0.0:25565`
 - `BACKEND_ADDR`: `127.0.0.1:25566`
@@ -84,7 +84,7 @@ Default addresses (configured as constants in `src/main.rs`):
 
 ---
 
-## Project Structure
+## Структура проекта
 
 ```text
 .
@@ -96,7 +96,7 @@ Default addresses (configured as constants in `src/main.rs`):
 
 ---
 
-## Credits
+## Благодарности
 
-- [Pumpkin-MC/Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) — Rust Minecraft server core
-- [Pumpkin-MC/pumpkin-java-multiversion](https://github.com/Pumpkin-MC/pumpkin-java-multiversion) — protocol translation tables & logic
+- [Pumpkin-MC/Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) — Minecraft-сервер на Rust
+- [Pumpkin-MC/pumpkin-java-multiversion](https://github.com/Pumpkin-MC/pumpkin-java-multiversion) — таблицы и логика трансляции протокола
