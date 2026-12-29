@@ -160,6 +160,81 @@ fn build_handshake(proto: i32, host: &[u8], port: u16, next_state: i32) -> Vec<u
     out
 }
 
+
+fn translate_merchant_offers(payload: &[u8], version: JavaMinecraftVersion) -> Option<Vec<u8>> {
+    let mut off = 0usize;
+    let mut out = Vec::with_capacity(payload.len());
+
+    let (sync_id, n) = read_varint_slice(&payload[off..])?;
+    off += n;
+    encode_varint(sync_id, &mut out);
+
+    let (count, n) = read_varint_slice(&payload[off..])?;
+    off += n;
+    encode_varint(count, &mut out);
+
+    for _ in 0..count {
+        // base_cost_a (ItemCost: item_id, count, pred_count=0)
+        let (item_id, n) = read_varint_slice(&payload[off..])?;
+        off += n;
+        let mapped = PacketTranslator::translate_item_id(item_id as u16, version) as i32;
+        encode_varint(mapped, &mut out);
+        let (icount, n) = read_varint_slice(&payload[off..])?;
+        off += n;
+        encode_varint(icount, &mut out);
+        let (preds, n) = read_varint_slice(&payload[off..])?;
+        off += n;
+        if preds != 0 { return None; } // fallback if complex components
+        encode_varint(0, &mut out);
+
+        // output (Slot: count, [item_id, add_comp, rem_comp])
+        let (scount, n) = read_varint_slice(&payload[off..])?;
+        off += n;
+        encode_varint(scount, &mut out);
+        if scount > 0 {
+            let (oid, n) = read_varint_slice(&payload[off..])?;
+            off += n;
+            let omapped = PacketTranslator::translate_item_id(oid as u16, version) as i32;
+            encode_varint(omapped, &mut out);
+            let (add_c, n) = read_varint_slice(&payload[off..])?;
+            off += n;
+            let (rem_c, n) = read_varint_slice(&payload[off..])?;
+            off += n;
+            if add_c != 0 || rem_c != 0 { return None; }
+            encode_varint(0, &mut out);
+            encode_varint(0, &mut out);
+        }
+
+        // cost_b (Option<ItemCost>)
+        if off >= payload.len() { return None; }
+        let has_b = payload[off];
+        off += 1;
+        out.push(has_b);
+        if has_b != 0 {
+            let (bid, n) = read_varint_slice(&payload[off..])?;
+            off += n;
+            let bmapped = PacketTranslator::translate_item_id(bid as u16, version) as i32;
+            encode_varint(bmapped, &mut out);
+            let (bcount, n) = read_varint_slice(&payload[off..])?;
+            off += n;
+            encode_varint(bcount, &mut out);
+            let (bpreds, n) = read_varint_slice(&payload[off..])?;
+            off += n;
+            if bpreds != 0 { return None; }
+            encode_varint(0, &mut out);
+        }
+
+        // out_of_stock(1) + uses(4) + max_uses(4) + xp(4) + special_price(4) + price_mult(4) + demand(4) = 25 bytes
+        if off + 25 > payload.len() { return None; }
+        out.extend_from_slice(&payload[off..off + 25]);
+        off += 25;
+    }
+
+    // remaining fields (villager_level, experience, is_regular, can_restock)
+    out.extend_from_slice(&payload[off..]);
+    Some(out)
+}
+
 async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
     let _ = client.set_nodelay(true);
     let (hs_id, hs_payload) = read_packet(&mut client, -1).await?;
@@ -308,7 +383,18 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
                     if version == CURRENT_MC_VERSION || version == JavaMinecraftVersion::V_26_4 {
                         Some((id, payload))
                     } else {
-                        entity_data::for_viewer(viewer_id, || PacketTranslator::translate_outgoing_packet(id, &payload, version))
+                        entity_data::for_viewer(viewer_id, || {
+                            let res = PacketTranslator::translate_outgoing_packet(id, &payload, version);
+                            if id == 54 {
+                                if let Some((cid, cpayload)) = res {
+                                    if let Some(fixed) = translate_merchant_offers(&cpayload, version) {
+                                        return Some((cid, fixed));
+                                    }
+                                    return Some((cid, cpayload));
+                                }
+                            }
+                            res
+                        })
                     }
                 }
             };
