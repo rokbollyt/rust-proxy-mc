@@ -1,12 +1,14 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
+static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_java_multiversion::packet::translator::PacketTranslator;
+use pumpkin_java_multiversion::translate::entity_data;
 use pumpkin_plugin_api::events_wit::JavaConnectionState;
 use pumpkin_util::version::JavaMinecraftVersion;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -254,6 +256,8 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
         }
     });
 
+    let viewer_id = NEXT_VIEWER.fetch_add(1, Ordering::Relaxed) as u128;
+    entity_data::join_viewer(viewer_id);
     let st_s2c = state.clone();
     let th_s2c = threshold.clone();
     let s2c = tokio::spawn(async move {
@@ -304,7 +308,7 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
                     if version == CURRENT_MC_VERSION || version == JavaMinecraftVersion::V_26_4 {
                         Some((id, payload))
                     } else {
-                        PacketTranslator::translate_outgoing_packet(id, &payload, version)
+                        entity_data::for_viewer(viewer_id, || PacketTranslator::translate_outgoing_packet(id, &payload, version))
                     }
                 }
             };
@@ -320,6 +324,7 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
         _ = c2s => {},
         _ = s2c => {},
     }
+    entity_data::forget_viewer(viewer_id);
     Ok(())
 }
 
