@@ -235,6 +235,41 @@ fn translate_merchant_offers(payload: &[u8], version: JavaMinecraftVersion) -> O
     Some(out)
 }
 
+
+fn inject_explosion_knockback(cpayload: &[u8], player_pos: (f64, f64, f64)) -> Option<Vec<u8>> {
+    // V1_21_9..V26_3 CExplosion layout: center(24) + radius(4) + block_count(4) + has_knockback(1) ...
+    if cpayload.len() < 33 || cpayload[32] != 0 {
+        return None;
+    }
+    let cx = f64::from_be_bytes(cpayload[0..8].try_into().ok()?);
+    let cy = f64::from_be_bytes(cpayload[8..16].try_into().ok()?);
+    let cz = f64::from_be_bytes(cpayload[16..24].try_into().ok()?);
+    let radius = f32::from_be_bytes(cpayload[24..28].try_into().ok()?) as f64;
+    let max_dist = (radius * 2.5).max(3.0);
+
+    let dx = player_pos.0 - cx;
+    let dy = (player_pos.1 + 0.9) - cy;
+    let dz = player_pos.2 - cz;
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if dist > max_dist {
+        return None;
+    }
+    let impact = (1.0 - dist / max_dist).clamp(0.15, 1.0);
+    let inv = if dist > 0.05 { 1.0 / dist } else { 0.0 };
+    let kb_x = dx * inv * impact * 0.95;
+    let kb_y = ((dy * inv).max(0.35) * 0.75 + 0.45) * impact * 1.22;
+    let kb_z = dz * inv * impact * 0.95;
+
+    let mut out = Vec::with_capacity(cpayload.len() + 24);
+    out.extend_from_slice(&cpayload[..32]);
+    out.push(1u8); // Some(knockback)
+    out.extend_from_slice(&kb_x.to_be_bytes());
+    out.extend_from_slice(&kb_y.to_be_bytes());
+    out.extend_from_slice(&kb_z.to_be_bytes());
+    out.extend_from_slice(&cpayload[33..]);
+    Some(out)
+}
+
 async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
     let _ = client.set_nodelay(true);
     let (hs_id, hs_payload) = read_packet(&mut client, -1).await?;
@@ -272,9 +307,11 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
 
     let state = Arc::new(AtomicU8::new(STATE_LOGIN));
     let threshold = Arc::new(AtomicI32::new(-1));
+    let player_pos = Arc::new(std::sync::Mutex::new((0.0f64, 0.0f64, 0.0f64)));
 
     let st_c2s = state.clone();
     let th_c2s = threshold.clone();
+    let pos_c2s = player_pos.clone();
     let c2s = tokio::spawn(async move {
         loop {
             let th = th_c2s.load(Ordering::Acquire);
@@ -320,6 +357,17 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
                     }
                 }
             };
+            if st == STATE_PLAY && (out_id == 30 || out_id == 31) && out_payload.len() >= 24 {
+                if let (Ok(xb), Ok(yb), Ok(zb)) = (
+                    out_payload[0..8].try_into(),
+                    out_payload[8..16].try_into(),
+                    out_payload[16..24].try_into(),
+                ) {
+                    if let Ok(mut g) = pos_c2s.lock() {
+                        *g = (f64::from_be_bytes(xb), f64::from_be_bytes(yb), f64::from_be_bytes(zb));
+                    }
+                }
+            }
             if write_packet(&mut bw, out_id, &out_payload, th).await.is_err() {
                 break;
             }
@@ -335,6 +383,7 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
     entity_data::join_viewer(viewer_id);
     let st_s2c = state.clone();
     let th_s2c = threshold.clone();
+    let pos_s2c = player_pos.clone();
     let s2c = tokio::spawn(async move {
         let mut pending_th = -1i32;
         loop {
@@ -388,6 +437,15 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
                             if id == 54 {
                                 if let Some((cid, cpayload)) = res {
                                     if let Some(fixed) = translate_merchant_offers(&cpayload, version) {
+                                        return Some((cid, fixed));
+                                    }
+                                    return Some((cid, cpayload));
+                                }
+                            }
+                            if id == 37 && version >= JavaMinecraftVersion::V_1_21_9 && version < JavaMinecraftVersion::V_26_4 {
+                                if let Some((cid, cpayload)) = res {
+                                    let ppos = pos_s2c.lock().map(|g| *g).unwrap_or((0.0, 0.0, 0.0));
+                                    if let Some(fixed) = inject_explosion_knockback(&cpayload, ppos) {
                                         return Some((cid, fixed));
                                     }
                                     return Some((cid, cpayload));
