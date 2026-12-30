@@ -26,7 +26,7 @@ const (
 	testPort     = 80
 	testPath     = "/test?cc=1"
 	expectedBody = "1banan"
-	mcHost       = "test.neuras-smp.pro"
+	mcHost       = "mc.funtime.su"
 	mcPort       = 25565
 	// Russian-speaking CIS + Baltics reachable from Russia (UA excluded because RU<->UA routing is mutually blocked)
 	defaultCC = "RU,BY,KZ,UZ,KG,TJ,AM,AZ,GE,MD,EE,LV,LT"
@@ -199,7 +199,7 @@ func getMCIPv4() net.IP {
 				}
 			}
 		}
-		mcIPv4 = net.ParseIP("45.93.200.165").To4()
+		mcIPv4 = net.ParseIP("185.9.145.146").To4()
 	})
 	return mcIPv4
 }
