@@ -1,0 +1,12 @@
+[package]
+name = "rust-proxy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+flate2 = "1.0"
+pumpkin-java-multiversion = { path = "/opt/pumpkin-java-multiversion" }
+pumpkin-util = { path = "/opt/Pumpkin/crates/pumpkin-util" }
+pumpkin-data = { path = "/opt/Pumpkin/crates/pumpkin-data" }
+pumpkin-plugin-api = { path = "/opt/Pumpkin/crates/pumpkin-plugin-api" }
