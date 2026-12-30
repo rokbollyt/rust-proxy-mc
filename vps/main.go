@@ -26,6 +26,8 @@ const (
 	testPort     = 80
 	testPath     = "/test?cc=1"
 	expectedBody = "1banan"
+	mcHost       = "test.neuras-smp.pro"
+	mcPort       = 25565
 	// Russian-speaking CIS + Baltics reachable from Russia (UA excluded because RU<->UA routing is mutually blocked)
 	defaultCC = "RU,BY,KZ,UZ,KG,TJ,AM,AZ,GE,MD,EE,LV,LT"
 	poolFile  = "/opt/rokboll-proxy/pool.json"
@@ -180,7 +182,160 @@ var (
 	connectReq   = []byte(fmt.Sprintf("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", testHost, testPort, testHost, testPort))
 	testIPv4     net.IP
 	testIPv4Once sync.Once
+	mcIPv4       net.IP
+	mcIPv4Once   sync.Once
+	mcPingBytes  []byte
+	mcPingOnce   sync.Once
 )
+
+func getMCIPv4() net.IP {
+	mcIPv4Once.Do(func() {
+		ips, err := net.LookupIP(mcHost)
+		if err == nil {
+			for _, ip := range ips {
+				if v4 := ip.To4(); v4 != nil {
+					mcIPv4 = v4
+					return
+				}
+			}
+		}
+		mcIPv4 = net.ParseIP("45.93.200.165").To4()
+	})
+	return mcIPv4
+}
+
+func encodeVarInt(v int) []byte {
+	var out []byte
+	u := uint32(v)
+	for {
+		b := byte(u & 0x7f)
+		u >>= 7
+		if u != 0 {
+			b |= 0x80
+		}
+		out = append(out, b)
+		if u == 0 {
+			break
+		}
+	}
+	return out
+}
+
+func getMCPingPacket() []byte {
+	mcPingOnce.Do(func() {
+		// Handshake packet (id=0, proto=767, host=mcHost, port=mcPort, next_state=1 Status) + Status Request (id=0)
+		var hs []byte
+		hs = append(hs, 0x00)
+		hs = append(hs, encodeVarInt(767)...)
+		hs = append(hs, encodeVarInt(len(mcHost))...)
+		hs = append(hs, []byte(mcHost)...)
+		hs = append(hs, byte(mcPort>>8), byte(mcPort&0xff))
+		hs = append(hs, 0x01)
+		pkt := append(encodeVarInt(len(hs)), hs...)
+		pkt = append(pkt, 0x01, 0x00) // Status Request
+		mcPingBytes = pkt
+	})
+	return mcPingBytes
+}
+
+func readVarInt(r io.Reader) (int, bool) {
+	var num, shift int
+	var b [1]byte
+	for i := 0; i < 5; i++ {
+		if _, err := io.ReadFull(r, b[:]); err != nil {
+			return 0, false
+		}
+		num |= int(b[0]&0x7f) << shift
+		if b[0]&0x80 == 0 {
+			return num, true
+		}
+		shift += 7
+	}
+	return 0, false
+}
+
+func checkMCTunnel(proto, addr string, timeout time.Duration) bool {
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	ip := getMCIPv4()
+	var rd io.Reader = conn
+	switch proto {
+	case "socks5":
+		if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			return false
+		}
+		greet := make([]byte, 2)
+		if _, err := io.ReadFull(conn, greet); err != nil || greet[0] != 0x05 || greet[1] != 0x00 {
+			return false
+		}
+		req := []byte{0x05, 0x01, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3], byte(mcPort >> 8), byte(mcPort & 0xff)}
+		if _, err := conn.Write(req); err != nil {
+			return false
+		}
+		head := make([]byte, 4)
+		if _, err := io.ReadFull(conn, head); err != nil || head[0] != 0x05 || head[1] != 0x00 {
+			return false
+		}
+		var skip int
+		switch head[3] {
+		case 0x01:
+			skip = 6
+		case 0x03:
+			lb := make([]byte, 1)
+			if _, err := io.ReadFull(conn, lb); err != nil {
+				return false
+			}
+			skip = int(lb[0]) + 2
+		case 0x04:
+			skip = 18
+		default:
+			return false
+		}
+		if _, err := io.CopyN(io.Discard, conn, int64(skip)); err != nil {
+			return false
+		}
+	case "socks4":
+		req := []byte{0x04, 0x01, byte(mcPort >> 8), byte(mcPort & 0xff), ip[0], ip[1], ip[2], ip[3], 0x00}
+		if _, err := conn.Write(req); err != nil {
+			return false
+		}
+		resp := make([]byte, 8)
+		if _, err := io.ReadFull(conn, resp); err != nil || resp[1] != 0x5a {
+			return false
+		}
+	default:
+		creq := fmt.Sprintf("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", mcHost, mcPort, mcHost, mcPort)
+		if _, err := conn.Write([]byte(creq)); err != nil {
+			return false
+		}
+		br := bufio.NewReaderSize(conn, 512)
+		statusLine, err := br.ReadString('\n')
+		if err != nil || !strings.Contains(statusLine, " 200") {
+			return false
+		}
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return false
+			}
+			if line == "\r\n" || line == "\n" {
+				break
+			}
+		}
+		rd = br
+	}
+
+	if _, err := conn.Write(getMCPingPacket()); err != nil {
+		return false
+	}
+	pktLen, ok := readVarInt(rd)
+	return ok && pktLen > 10 && pktLen < 262144
+}
 
 type candidate struct {
 	host string
@@ -551,7 +706,7 @@ func harvestProto(proto string, urls []string, workers int) {
 						default:
 							cc, ok = checkHTTPConnect(addr, 2500*time.Millisecond, defaultCC)
 						}
-						if ok {
+						if ok && checkMCTunnel(proto, addr, 3000*time.Millisecond) {
 							totalFound.Add(1)
 							px := proto + "://" + addr
 							poolMu.Lock()
