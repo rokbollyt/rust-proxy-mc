@@ -1,0 +1,9 @@
+name = "rokboll-proxy"
+main = "src/index.js"
+compatibility_date = "2024-09-23"
+
+routes = [
+  { pattern = "rokboll.xyz/proxy*", zone_name = "rokboll.xyz" },
+  { pattern = "rokboll.xyz/test*", zone_name = "rokboll.xyz" },
+  { pattern = "api.rokboll.xyz/*", zone_name = "rokboll.xyz" }
+]
