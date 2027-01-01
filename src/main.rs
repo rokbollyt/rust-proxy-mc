@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
@@ -270,6 +271,64 @@ fn inject_explosion_knockback(cpayload: &[u8], player_pos: (f64, f64, f64)) -> O
     Some(out)
 }
 
+fn parse_player_position(payload: &[u8]) -> Option<(i32, f64, f64, f64, f32, f32, i32)> {
+    let (tp_id, n) = read_varint_slice(payload)?;
+    if payload.len() < n + 60 {
+        return None;
+    }
+    let b = &payload[n..];
+    let x = f64::from_be_bytes(b[0..8].try_into().ok()?);
+    let y = f64::from_be_bytes(b[8..16].try_into().ok()?);
+    let z = f64::from_be_bytes(b[16..24].try_into().ok()?);
+    // skip delta dx, dy, dz (b[24..48])
+    let yaw = f32::from_be_bytes(b[48..52].try_into().ok()?);
+    let pitch = f32::from_be_bytes(b[52..56].try_into().ok()?);
+    let flags = i32::from_be_bytes(b[56..60].try_into().ok()?);
+    Some((tp_id, x, y, z, yaw, pitch, flags))
+}
+
+fn build_accept_teleport(tp_id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(37);
+    encode_varint(tp_id, &mut out);
+    out.extend_from_slice(&x.to_be_bytes());
+    out.extend_from_slice(&y.to_be_bytes());
+    out.extend_from_slice(&z.to_be_bytes());
+    out.extend_from_slice(&yaw.to_be_bytes());
+    out.extend_from_slice(&pitch.to_be_bytes());
+    out
+}
+
+fn rewrite_status_protocol(payload: &[u8], client_proto: i32) -> Option<Vec<u8>> {
+    let (slen, off) = read_varint_slice(payload)?;
+    if slen < 0 || payload.len() < off + slen as usize {
+        return None;
+    }
+    let json_bytes = &payload[off..off + slen as usize];
+    let json_str = std::str::from_utf8(json_bytes).ok()?;
+    let needle = "\"protocol\":";
+    let pos = json_str.find(needle)?;
+    let num_start = pos + needle.len();
+    let rest = &json_str[num_start..];
+    let ws_len = rest.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+    let digits_start = num_start + ws_len;
+    let digits_len = json_str[digits_start..]
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'-')
+        .count();
+    if digits_len == 0 {
+        return None;
+    }
+    let mut new_json = String::with_capacity(json_str.len() + 8);
+    new_json.push_str(&json_str[..digits_start]);
+    new_json.push_str(&client_proto.to_string());
+    new_json.push_str(&json_str[digits_start + digits_len..]);
+
+    let mut out = Vec::with_capacity(new_json.len() + 8);
+    encode_varint(new_json.len() as i32, &mut out);
+    out.extend_from_slice(new_json.as_bytes());
+    Some(out)
+}
+
 async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
     let _ = client.set_nodelay(true);
     let (hs_id, hs_payload) = read_packet(&mut client, -1).await?;
@@ -283,14 +342,37 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
     let mut backend = TcpStream::connect(BACKEND_ADDR).await?;
     let _ = backend.set_nodelay(true);
 
-    // Status ping or native 26.4.1 -> zero-copy passthrough
-    if next_state == 1 || proto == CURRENT_PROTO {
+    // Status ping: rewrite version.protocol for 1.21.11..26.4 so server list shows compatible
+    if next_state == 1 {
+        let out_hs = if (774..CURRENT_PROTO).contains(&proto) {
+            build_handshake(CURRENT_PROTO, &host, port, next_state)
+        } else {
+            hs_payload.clone()
+        };
+        write_packet(&mut backend, 0, &out_hs, -1).await?;
+        if (774..CURRENT_PROTO).contains(&proto) {
+            if let Ok((req_id, req_payload)) = read_packet(&mut client, -1).await {
+                write_packet(&mut backend, req_id, &req_payload, -1).await?;
+                if let Ok((resp_id, resp_payload)) = read_packet(&mut backend, -1).await {
+                    let patched = rewrite_status_protocol(&resp_payload, proto).unwrap_or(resp_payload);
+                    write_packet(&mut client, resp_id, &patched, -1).await?;
+                }
+            }
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+        return Ok(());
+    }
+
+    // Native 26.4.1 -> zero-copy passthrough
+    if proto == CURRENT_PROTO {
+        println!("[join] proto={proto} (native 26.4.1 zero-copy)");
         write_packet(&mut backend, 0, &hs_payload, -1).await?;
         let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
         return Ok(());
     }
 
     let version = JavaMinecraftVersion::from_protocol(proto as u32);
+    println!("[join] proto={proto} -> {version:?}");
     if version == JavaMinecraftVersion::V_1_7_2 && proto != 4 {
         // unsupported protocol -> passthrough so server kicks cleanly
         write_packet(&mut backend, 0, &hs_payload, -1).await?;
@@ -308,10 +390,14 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
     let state = Arc::new(AtomicU8::new(STATE_LOGIN));
     let threshold = Arc::new(AtomicI32::new(-1));
     let player_pos = Arc::new(std::sync::Mutex::new((0.0f64, 0.0f64, 0.0f64)));
+    let player_rot = Arc::new(std::sync::Mutex::new((0.0f32, 0.0f32)));
+    let pending_tp = Arc::new(std::sync::Mutex::new(HashMap::<i32, (f64, f64, f64, f32, f32)>::new()));
 
     let st_c2s = state.clone();
     let th_c2s = threshold.clone();
     let pos_c2s = player_pos.clone();
+    let rot_c2s = player_rot.clone();
+    let tp_c2s = pending_tp.clone();
     let c2s = tokio::spawn(async move {
         loop {
             let th = th_c2s.load(Ordering::Acquire);
@@ -345,13 +431,30 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
                     }
                 }
                 _ => {
-                    if let Some(t) = PacketTranslator::translate_incoming_packet(
+                    let (cur_yaw, cur_pitch) = rot_c2s.lock().map(|g| *g).unwrap_or((0.0, 0.0));
+                    if let Some((tid, tp)) = PacketTranslator::translate_incoming_packet(
                         id,
                         &payload,
                         version,
-                        || (0.0, 0.0),
+                        || (cur_yaw, cur_pitch),
                     ) {
-                        t
+                        // Fix ACCEPT_TELEPORTATION (id=0) for < 26.3: pumpkin-java-multiversion writes (0,0,0,0,0)
+                        // which vanilla 26.4.1 rejects as Invalid move player packet.
+                        if tid == 0 && version < JavaMinecraftVersion::V_26_3 {
+                            if let Some((tp_id, _)) = read_varint_slice(&payload) {
+                                let target = tp_c2s.lock().ok().and_then(|mut m| m.remove(&tp_id));
+                                if let Some((x, y, z, yaw, pitch)) = target {
+                                    (tid, build_accept_teleport(tp_id, x, y, z, yaw, pitch))
+                                } else {
+                                    let (px, py, pz) = pos_c2s.lock().map(|g| *g).unwrap_or((0.0, 0.0, 0.0));
+                                    (tid, build_accept_teleport(tp_id, px, py, pz, cur_yaw, cur_pitch))
+                                }
+                            } else {
+                                (tid, tp)
+                            }
+                        } else {
+                            (tid, tp)
+                        }
                     } else {
                         (id, payload)
                     }
@@ -365,6 +468,13 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
                 ) {
                     if let Ok(mut g) = pos_c2s.lock() {
                         *g = (f64::from_be_bytes(xb), f64::from_be_bytes(yb), f64::from_be_bytes(zb));
+                    }
+                }
+                if out_id == 31 && out_payload.len() >= 32 {
+                    if let (Ok(yb), Ok(pb)) = (out_payload[24..28].try_into(), out_payload[28..32].try_into()) {
+                        if let Ok(mut g) = rot_c2s.lock() {
+                            *g = (f32::from_be_bytes(yb), f32::from_be_bytes(pb));
+                        }
                     }
                 }
             }
@@ -384,6 +494,8 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
     let st_s2c = state.clone();
     let th_s2c = threshold.clone();
     let pos_s2c = player_pos.clone();
+    let rot_s2c = player_rot.clone();
+    let tp_s2c = pending_tp.clone();
     let s2c = tokio::spawn(async move {
         let mut pending_th = -1i32;
         loop {
@@ -413,6 +525,29 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
                     th_s2c.store(pending_th, Ordering::Release);
                 }
                 continue;
+            }
+            if st == STATE_PLAY && id == 74 {
+                if let Some((tp_id, rx, ry, rz, ryaw, rpitch, flags)) = parse_player_position(&payload) {
+                    let (px, py, pz) = pos_s2c.lock().map(|g| *g).unwrap_or((0.0, 0.0, 0.0));
+                    let (cyaw, cpitch) = rot_s2c.lock().map(|g| *g).unwrap_or((0.0, 0.0));
+                    let x = if (flags & 0x01) != 0 { px + rx } else { rx };
+                    let y = if (flags & 0x02) != 0 { py + ry } else { ry };
+                    let z = if (flags & 0x04) != 0 { pz + rz } else { rz };
+                    let yaw = if (flags & 0x08) != 0 { cyaw + ryaw } else { ryaw };
+                    let pitch = if (flags & 0x10) != 0 { cpitch + rpitch } else { rpitch };
+                    if let Ok(mut g) = pos_s2c.lock() {
+                        *g = (x, y, z);
+                    }
+                    if let Ok(mut g) = rot_s2c.lock() {
+                        *g = (yaw, pitch);
+                    }
+                    if let Ok(mut m) = tp_s2c.lock() {
+                        if m.len() > 64 {
+                            m.clear();
+                        }
+                        m.insert(tp_id, (x, y, z, yaw, pitch));
+                    }
+                }
             }
             let out = match st {
                 STATE_LOGIN => PacketTranslator::translate_connection_outgoing(
