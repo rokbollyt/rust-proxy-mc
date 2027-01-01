@@ -566,6 +566,9 @@ async fn handle_client(mut client: TcpStream) -> std::io::Result<()> {
                 _ => {
                     if version == CURRENT_MC_VERSION || version == JavaMinecraftVersion::V_26_4 {
                         Some((id, payload))
+                    } else if id == 134 && version < JavaMinecraftVersion::V_26_3 {
+                        // Drop UPDATE_ADVANCEMENTS for < 26.3: avoids DecoderException on 26.4.1 advancement payloads
+                        None
                     } else {
                         entity_data::for_viewer(viewer_id, || {
                             let res = PacketTranslator::translate_outgoing_packet(id, &payload, version);
